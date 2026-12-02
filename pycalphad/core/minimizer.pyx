@@ -1289,13 +1289,16 @@ cpdef double[::1] solve_state(SystemSpecification spec, SystemState state):
     """
     cdef double[::1,:] equilibrium_matrix  # Fortran ordering required by call into lapack
     cdef double[::1] equilibrium_soln
-    cdef int chempot_idx, i, row, cs_idx, size, rank
+    cdef int chempot_idx, i, row, cs_idx, size, rank, k, comp_idx
     cdef int num_phase_rows = state.stable_compset_indices.shape[0]
+    cdef double gradient, decrease, resolution
     cdef CompsetState csst
     cdef CompositionSet compset
 
     state.recompute(spec, curvature_correction=True)
-    # The steps that would bring each stable composition set to internal equilibrium with the chemical potentials
+    # The steps that would bring each stable composition set to internal equilibrium with the chemical potentials. A
+    # step whose decrease of G - mu.N (the Newton decrement) is below the rounding error of that energy has nothing
+    # left to find, however large it is along a nearly flat direction.
     state.largest_internal_step = 0
     state.delta_statevars[:] = 0
     for i in range(num_phase_rows):
@@ -1303,8 +1306,16 @@ cpdef double[::1] solve_state(SystemSpecification spec, SystemState state):
         compset = state.compsets[cs_idx]
         csst = state.cs_states[cs_idx]
         csst.newton_step(state.chemical_potentials, state.delta_statevars)
-        state.largest_internal_step = fmax(state.largest_internal_step, largest_relative_step(
-            state.dof[cs_idx, spec.num_statevars:compset.dof.shape[0]], csst.delta_y, csst.unmet_steps))
+        decrease = 0
+        for k in range(csst.delta_y.shape[0]):
+            gradient = csst.grad[spec.num_statevars + k]
+            for comp_idx in range(spec.num_components):
+                gradient -= state.chemical_potentials[comp_idx] * csst.mass_jac[comp_idx, spec.num_statevars + k]
+            decrease -= gradient * csst.delta_y[k]
+        free_energy(csst, state.chemical_potentials, &resolution)
+        if decrease > resolution:
+            state.largest_internal_step = fmax(state.largest_internal_step, largest_relative_step(
+                state.dof[cs_idx, spec.num_statevars:compset.dof.shape[0]], csst.delta_y, csst.unmet_steps))
 
     if spec.debugging_output:
         for i in range(state.free_stable_compset_indices.shape[0]):
